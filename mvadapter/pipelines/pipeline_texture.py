@@ -4,8 +4,10 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
+import open3d as o3d
 import torch
 import torch.nn.functional as F
+import trimesh
 from PIL import Image
 from spandrel import ModelLoader
 
@@ -22,7 +24,6 @@ from mvadapter.utils.mesh_utils import (
     render,
     replace_mesh_texture_and_save,
 )
-from mvadapter.utils.mesh_utils.mesh_process import process_raw
 
 
 def clear():
@@ -61,7 +62,7 @@ class TexturePipeline:
         self.device = device
         self.ctx = NVDiffRastContextWrapper(device=self.device)
         self.cam_proj = CameraProjection(
-            pb_backend="torch-cuda", bg_remover=None, device=self.device
+            pb_backend="torch-cuda", bg_remover=None, device=self.device, context_type="cuda"
         )
         if upscaler_ckpt_path is not None:
             self.upscaler = ModelLoader().load_from_file(upscaler_ckpt_path)
@@ -71,6 +72,63 @@ class TexturePipeline:
             self.inpainter.to(self.device).eval()
 
         self.smart_painter = SmartPainter(self.device)
+
+    def _export_autouv_mesh(self, mesh_path: str, save_path: str):
+        scene = trimesh.load(mesh_path, force="mesh", process=False)
+        if isinstance(scene, trimesh.Trimesh):
+            tri_mesh = scene
+        elif isinstance(scene, trimesh.scene.Scene):
+            tri_mesh = trimesh.Trimesh()
+            for obj in scene.geometry.values():
+                tri_mesh = trimesh.util.concatenate([tri_mesh, obj])
+        else:
+            raise ValueError(f"Unknown mesh type at {mesh_path}.")
+
+        vertices = tri_mesh.vertices.astype(np.float32)
+        faces = tri_mesh.faces.astype(np.int64)
+        normals = tri_mesh.vertex_normals.astype(np.float32)
+
+        device = o3d.core.Device("CPU:0")
+        o3d_mesh = o3d.t.geometry.TriangleMesh(device)
+        o3d_mesh.vertex.positions = o3d.core.Tensor(vertices, o3d.core.float32, device)
+        o3d_mesh.triangle.indices = o3d.core.Tensor(faces, o3d.core.int64, device)
+        o3d_mesh.compute_uvatlas(
+            size=1024,
+            gutter=2.5,
+            max_stretch=0.1666666716337204,
+            parallel_partitions=16,
+            nthreads=0,
+        )
+
+        v_tex = o3d_mesh.triangle.texture_uvs.numpy().reshape(-1, 2).astype(np.float32)
+        v_tex[:, 1] = 1.0 - v_tex[:, 1]
+
+        vertices_f3 = vertices[faces].reshape(-1, 3)
+        normals_f3 = normals[faces].reshape(-1, 3)
+
+        v_tex_u_uint32 = v_tex[:, 0].view(np.uint32)
+        v_tex_v_uint32 = v_tex[:, 1].view(np.uint32)
+        v_hashed = (v_tex_u_uint32.astype(np.uint64) << 32) | v_tex_v_uint32.astype(np.uint64)
+        _, first_indices, inverse_indices = np.unique(
+            v_hashed,
+            return_index=True,
+            return_inverse=True,
+        )
+
+        v_tex = v_tex[first_indices]
+        vertices_f3 = vertices_f3[first_indices]
+        normals_f3 = normals_f3[first_indices]
+        t_tex_idx = inverse_indices.reshape(-1, 3).astype(np.int64)
+
+        visual = trimesh.visual.TextureVisuals(uv=v_tex)
+        uv_mesh = trimesh.Trimesh(
+            vertices=vertices_f3,
+            faces=t_tex_idx,
+            vertex_normals=normals_f3,
+            visual=visual,
+            process=False,
+        )
+        uv_mesh.export(save_path)
 
     def load_packed_images(self, packed_image_path: Optional[str]) -> List[Image.Image]:
         if packed_image_path is None:
@@ -177,6 +235,8 @@ class TexturePipeline:
             os.makedirs(debug_dir, exist_ok=True)
 
         if uv_unwarp:
+            from mvadapter.utils.mesh_utils.mesh_process import process_raw
+
             file_suffix = os.path.splitext(mesh_path)[-1]
             mesh_path_new = mesh_path.replace(file_suffix, f"_unwarp{file_suffix}")
             process_raw(mesh_path, mesh_path_new, preprocess=preprocess_mesh)
@@ -190,6 +250,21 @@ class TexturePipeline:
             default_uv_size=uv_size,
             device=self.device,
         )
+
+        if mesh.v_tex is None:
+            file_suffix = os.path.splitext(mesh_path)[-1]
+            mesh_path_autouv = mesh_path.replace(file_suffix, f"_autouv{file_suffix}")
+            if not os.path.exists(mesh_path_autouv):
+                self._export_autouv_mesh(mesh_path, mesh_path_autouv)
+            mesh_path = mesh_path_autouv
+            mesh = load_mesh(
+                mesh_path,
+                rescale=True,
+                move_to_center=move_to_center,
+                front_x_to_y=front_x,
+                default_uv_size=uv_size,
+                device=self.device,
+            )
 
         # projection
         if camera_projection_type == "PERSP":

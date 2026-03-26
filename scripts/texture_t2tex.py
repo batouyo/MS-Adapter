@@ -19,6 +19,15 @@ if __name__ == "__main__":
     parser.add_argument("--save_name", type=str, default="t2tex_sample")
     # Extra
     parser.add_argument("--preprocess_mesh", action="store_true")
+    parser.add_argument("--style_image", type=str, default=None)
+    parser.add_argument("--ip_adapter_path", type=str, default=None)
+    parser.add_argument("--ip_adapter_subfolder", type=str, default="sdxl_models")
+    parser.add_argument(
+        "--ip_adapter_weight_name", type=str, default="ip-adapter_sdxl.bin"
+    )
+    parser.add_argument("--ip_adapter_scale", type=float, default=0.7)
+    parser.add_argument("--ip_adapter_scale_min", type=float, default=0.0)
+    parser.add_argument("--ip_adapter_start_ratio", type=float, default=0.7)
     args = parser.parse_args()
 
     if args.variant == "sdxl":
@@ -42,6 +51,15 @@ if __name__ == "__main__":
     num_views = 6
 
     # Prepare pipelines
+    prepare_kwargs = {}
+    if args.variant == "sdxl":
+        prepare_kwargs = {
+            "ip_adapter_path": args.ip_adapter_path,
+            "ip_adapter_subfolder": args.ip_adapter_subfolder,
+            "ip_adapter_weight_name": args.ip_adapter_weight_name,
+            "ip_adapter_scale": args.ip_adapter_scale,
+        }
+
     pipe = prepare_pipeline(
         base_model=base_model,
         vae_model=vae_model,
@@ -52,6 +70,7 @@ if __name__ == "__main__":
         num_views=num_views,
         device=device,
         dtype=torch.float16,
+        **prepare_kwargs,
     )
     texture_pipe = TexturePipeline(
         upscaler_ckpt_path="./checkpoints/RealESRGAN_x2plus.pth",
@@ -63,6 +82,15 @@ if __name__ == "__main__":
     os.makedirs(args.save_dir, exist_ok=True)
 
     # 1. run MV-Adapter to generate multi-view images
+    run_kwargs = {}
+    if args.variant == "sdxl":
+        run_kwargs = {
+            "style_image_path": args.style_image,
+            "ip_adapter_scale": args.ip_adapter_scale,
+            "ip_adapter_scale_min": args.ip_adapter_scale_min,
+            "ip_adapter_start_ratio": args.ip_adapter_start_ratio,
+        }
+
     images, pos_images, normal_images = run_pipeline(
         pipe,
         mesh_path=args.mesh,
@@ -75,6 +103,7 @@ if __name__ == "__main__":
         seed=args.seed,
         negative_prompt="watermark, ugly, deformed, noisy, blurry, low contrast",
         device=device,
+        **run_kwargs,
     )
     mv_path = os.path.join(args.save_dir, f"{args.save_name}.png")
     make_image_grid(images, rows=1).save(mv_path)

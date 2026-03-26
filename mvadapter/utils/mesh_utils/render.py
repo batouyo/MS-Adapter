@@ -28,7 +28,7 @@ class RenderOutput:
 
 
 class NVDiffRastContextWrapper:
-    def __init__(self, device: str, context_type: str = "gl"):
+    def __init__(self, device: str, context_type: str = "cuda"):
         if context_type == "gl":
             self.ctx = dr.RasterizeGLContext(device=device)
         elif context_type == "cuda":

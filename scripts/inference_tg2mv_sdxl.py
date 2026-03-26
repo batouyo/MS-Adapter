@@ -2,6 +2,7 @@ import argparse
 
 import torch
 from diffusers import AutoencoderKL, DDPMScheduler, LCMScheduler, UNet2DConditionModel
+from PIL import Image
 
 from mvadapter.models.attention_processor import DecoupledMVRowColSelfAttnProcessor2_0
 from mvadapter.pipelines.pipeline_mvadapter_t2mv_sdxl import MVAdapterT2MVSDXLPipeline
@@ -20,6 +21,10 @@ def prepare_pipeline(
     num_views,
     device,
     dtype,
+    ip_adapter_path=None,
+    ip_adapter_subfolder="sdxl_models",
+    ip_adapter_weight_name="ip-adapter_sdxl.bin",
+    ip_adapter_scale=0.7,
 ):
     # Load vae and unet if provided
     pipe_kwargs = {}
@@ -45,8 +50,22 @@ def prepare_pipeline(
         shift_scale=8.0,
         scheduler_class=scheduler_class,
     )
+
+    if ip_adapter_path is not None:
+        if not hasattr(pipe, "load_ip_adapter"):
+            raise RuntimeError("Current diffusers version does not support IP-Adapter API")
+        pipe.load_ip_adapter(
+            ip_adapter_path,
+            subfolder=ip_adapter_subfolder,
+            weight_name=ip_adapter_weight_name,
+        )
+        pipe.set_ip_adapter_scale(ip_adapter_scale)
+
+    use_custom_cross_attn = ip_adapter_path is None
     pipe.init_custom_adapter(
-        num_views=num_views, self_attn_processor=DecoupledMVRowColSelfAttnProcessor2_0
+        num_views=num_views,
+        self_attn_processor=DecoupledMVRowColSelfAttnProcessor2_0,
+        custom_cross_attn=use_custom_cross_attn,
     )
     pipe.load_custom_adapter(
         adapter_path, weight_name="mvadapter_tg2mv_sdxl.safetensors"
@@ -61,9 +80,31 @@ def prepare_pipeline(
         pipe.load_lora_weights(model_, weight_name=name_)
 
     # vae slicing for lower memory usage
-    pipe.enable_vae_slicing()
+    if hasattr(pipe, "vae") and hasattr(pipe.vae, "enable_slicing"):
+        pipe.vae.enable_slicing()
+    else:
+        pipe.enable_vae_slicing()
 
     return pipe
+
+
+def get_ip_adapter_schedule_callback(
+    total_steps,
+    start_ratio=0.7,
+    min_scale=0.0,
+    max_scale=0.7,
+):
+    def _callback(pipe, step, timestep, callback_kwargs):
+        progress = float(step + 1) / max(float(total_steps), 1.0)
+        if progress < start_ratio:
+            current_scale = min_scale
+        else:
+            alpha = (progress - start_ratio) / max(1.0 - start_ratio, 1e-6)
+            current_scale = min_scale + alpha * (max_scale - min_scale)
+        pipe.set_ip_adapter_scale(float(current_scale))
+        return callback_kwargs
+
+    return _callback
 
 
 def run_pipeline(
@@ -78,6 +119,11 @@ def run_pipeline(
     seed,
     negative_prompt,
     lora_scale=1.0,
+    style_image_path=None,
+    ip_adapter_scale=0.7,
+    ip_adapter_scale_min=0.0,
+    ip_adapter_start_ratio=0.7,
+    mesh_default_uv_size=1024,
     device="cuda",
 ):
     # Prepare cameras
@@ -93,7 +139,12 @@ def run_pipeline(
     )
     ctx = NVDiffRastContextWrapper(device=device)
 
-    mesh = load_mesh(mesh_path, rescale=True, device=device)
+    mesh = load_mesh(
+        mesh_path,
+        rescale=True,
+        default_uv_size=mesh_default_uv_size,
+        device=device,
+    )
     render_out = render(
         ctx,
         mesh,
@@ -123,6 +174,18 @@ def run_pipeline(
     if seed != -1:
         pipe_kwargs["generator"] = torch.Generator(device=device).manual_seed(seed)
 
+    style_image = None
+    if style_image_path is not None:
+        style_image = Image.open(style_image_path).convert("RGB")
+        pipe.set_ip_adapter_scale(ip_adapter_scale_min)
+        pipe_kwargs["callback_on_step_end"] = get_ip_adapter_schedule_callback(
+            total_steps=num_inference_steps,
+            start_ratio=ip_adapter_start_ratio,
+            min_scale=ip_adapter_scale_min,
+            max_scale=ip_adapter_scale,
+        )
+        pipe_kwargs["callback_on_step_end_tensor_inputs"] = ["latents"]
+
     images = pipe(
         text,
         height=height,
@@ -133,6 +196,7 @@ def run_pipeline(
         control_image=control_images,
         control_conditioning_scale=1.0,
         negative_prompt=negative_prompt,
+        ip_adapter_image=style_image,
         cross_attention_kwargs={"scale": lora_scale},
         **pipe_kwargs,
     ).images
@@ -154,11 +218,20 @@ if __name__ == "__main__":
     parser.add_argument("--lora_model", type=str, default=None)
     parser.add_argument("--adapter_path", type=str, default="huanngzh/mv-adapter")
     parser.add_argument("--num_views", type=int, default=6)
+    parser.add_argument("--ip_adapter_path", type=str, default=None)
+    parser.add_argument("--ip_adapter_subfolder", type=str, default="sdxl_models")
+    parser.add_argument(
+        "--ip_adapter_weight_name", type=str, default="ip-adapter_sdxl.bin"
+    )
+    parser.add_argument("--ip_adapter_scale", type=float, default=0.7)
+    parser.add_argument("--ip_adapter_scale_min", type=float, default=0.0)
+    parser.add_argument("--ip_adapter_start_ratio", type=float, default=0.7)
     # Device
     parser.add_argument("--device", type=str, default="cuda")
     # Inference
     parser.add_argument("--mesh", type=str, required=True)
     parser.add_argument("--text", type=str, required=True)
+    parser.add_argument("--style_image", type=str, default=None)
     parser.add_argument("--num_inference_steps", type=int, default=50)
     parser.add_argument("--guidance_scale", type=float, default=7.0)
     parser.add_argument("--seed", type=int, default=-1)
@@ -181,6 +254,10 @@ if __name__ == "__main__":
         num_views=args.num_views,
         device=args.device,
         dtype=torch.float16,
+        ip_adapter_path=args.ip_adapter_path,
+        ip_adapter_subfolder=args.ip_adapter_subfolder,
+        ip_adapter_weight_name=args.ip_adapter_weight_name,
+        ip_adapter_scale=args.ip_adapter_scale,
     )
     images, pos_images, normal_images = run_pipeline(
         pipe,
@@ -194,6 +271,10 @@ if __name__ == "__main__":
         seed=args.seed,
         negative_prompt=args.negative_prompt,
         lora_scale=args.lora_scale,
+        style_image_path=args.style_image,
+        ip_adapter_scale=args.ip_adapter_scale,
+        ip_adapter_scale_min=args.ip_adapter_scale_min,
+        ip_adapter_start_ratio=args.ip_adapter_start_ratio,
         device=args.device,
     )
     make_image_grid(images, rows=1).save(args.output)

@@ -38,6 +38,7 @@ from transformers import (
 from ..loaders import CustomAdapterMixin
 from ..models.attention_processor import (
     DecoupledMVRowSelfAttnProcessor2_0,
+    default_set_attn_proc_func,
     set_unet_2d_condition_attn_processor,
 )
 
@@ -721,6 +722,7 @@ class MVAdapterT2MVSDXLPipeline(StableDiffusionXLPipeline, CustomAdapterMixin):
         # Multi-view adapter
         num_views: int = 1,
         self_attn_processor: Any = DecoupledMVRowSelfAttnProcessor2_0,
+        custom_cross_attn: bool = True,
         # Condition encoder
         cond_in_channels: int = 6,
         # For training
@@ -748,13 +750,17 @@ class MVAdapterT2MVSDXLPipeline(StableDiffusionXLPipeline, CustomAdapterMixin):
                 use_mv=True,
                 use_ref=False,
             ),
-            set_cross_attn_proc_func=lambda name, hs, cad, ap: self_attn_processor(
-                query_dim=hs,
-                inner_dim=hs,
-                num_views=num_views,
-                name=name,
-                use_mv=False,
-                use_ref=False,
+            set_cross_attn_proc_func=(
+                (lambda name, hs, cad, ap: self_attn_processor(
+                    query_dim=hs,
+                    inner_dim=hs,
+                    num_views=num_views,
+                    name=name,
+                    use_mv=False,
+                    use_ref=False,
+                ))
+                if custom_cross_attn
+                else default_set_attn_proc_func
             ),
         )
 

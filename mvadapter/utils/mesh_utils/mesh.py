@@ -513,14 +513,26 @@ def replace_mesh_texture_and_save(
             task_id=task_id,
         )
     elif backend == "gltflib":
-        replace_mesh_texture_and_save_gltflib(
-            input_path,
-            output_path,
-            texture,
-            metallic_roughness_texture=metallic_roughness_texture,
-            normal_texture=normal_texture,
-            normal_strength=normal_strength,
-            task_id=task_id,
-        )
+        try:
+            replace_mesh_texture_and_save_gltflib(
+                input_path,
+                output_path,
+                texture,
+                metallic_roughness_texture=metallic_roughness_texture,
+                normal_texture=normal_texture,
+                normal_strength=normal_strength,
+                task_id=task_id,
+            )
+        except Exception as exc:
+            print(f"[replace_mesh_texture_and_save] gltflib failed, fallback to trimesh: {exc}")
+            replace_mesh_texture_and_save_trimesh(
+                input_path,
+                output_path,
+                texture,
+                metallic_roughness_texture=metallic_roughness_texture,
+                normal_texture=normal_texture,
+                texture_format=texture_format,
+                task_id=task_id,
+            )
     else:
         raise NotImplementedError
